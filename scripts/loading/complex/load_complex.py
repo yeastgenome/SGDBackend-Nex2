@@ -40,6 +40,16 @@ log_file = "scripts/loading/complex/logs/load_complex.log"
 
 def load_complex():
 
+    print("Getting all json data from complex portal...")
+    print(datetime.now())
+
+    # Fetched before the database reads below: those open a transaction, and
+    # EBI retries can outlast the server's idle-in-transaction timeout.
+    # The search endpoint returns 404/503 interchangeably while EBI is
+    # overloaded, so a 404 here is transient (not "missing") -- retry it.
+    all_json = get_json(all_json_url, treat_404_as_missing=False)
+    elements = all_json['elements']
+
     nex_session = get_session()
 
 
@@ -86,18 +96,8 @@ def load_complex():
         complex_id_to_alias_list[x.complex_id] = alias_list
  
 
-    print("Getting all json data from complex portal...")
-    print(datetime.now())
-
-
     fw = open(log_file, "w")
-    
-    # The search endpoint returns 404/503 interchangeably while EBI is
-    # overloaded, so a 404 here is transient (not "missing") -- retry it.
-    all_json = get_json(all_json_url, treat_404_as_missing=False)
-    elements = all_json['elements']
 
-    
     print("Getting data from complex portal for each complex...")
     print(datetime.now())
 
@@ -125,7 +125,30 @@ def load_complex():
         systematicName = y['systematicName']
 
         intact_id = y.get("ac")
-        
+
+        # Fetch the sequence export here too, before this complex touches the
+        # database: EBI retries can take minutes, and a transaction left open
+        # that long is killed by the server's idle-in-transaction timeout.
+        # Try both CPX-... and EBI-... just in case
+        seq_ids = []
+        if complexAC:
+            seq_ids.append(complexAC)        # CPX-1717
+        if intact_id and intact_id not in seq_ids:
+            seq_ids.append(intact_id)        # EBI-2435077
+
+        s = 404
+        for seq_id in seq_ids:
+            seqUrl = seq_json_url_template.replace("REPLACE_ID_HERE", seq_id)
+            print(complexAC, ": Trying seq export:", seqUrl)
+            s = get_json(seqUrl)
+            if s != 404:
+                break
+
+        if s == 404:
+            print("Can't access sequence export for", complexAC,
+                  "– continuing without sequences.")
+            s = {"data": []}   # no sequences, but don't skip participants
+
         aliases = []
         for synonym in y['synonyms']:
             if ('Synonym', synonym) not in aliases:
@@ -206,26 +229,6 @@ def load_complex():
 
         update_complex_alias(nex_session, fw, dbentity_id, aliases, source_id, complex_id_to_alias_list.get(complex_id))
 
-        # Try both CPX-... and EBI-... just in case
-        seq_ids = []
-        if complexAC:
-            seq_ids.append(complexAC)        # CPX-1717
-        if intact_id and intact_id not in seq_ids:
-            seq_ids.append(intact_id)        # EBI-2435077
-
-        s = 404
-        for seq_id in seq_ids:
-            seqUrl = seq_json_url_template.replace("REPLACE_ID_HERE", seq_id)
-            print(complexAC, ": Trying seq export:", seqUrl)
-            s = get_json(seqUrl)
-            if s != 404:
-                break
-
-        if s == 404:
-            print("Can't access sequence export for", complexAC,
-                  "– continuing without sequences.")
-            s = {"data": []}   # no sequences, but don't skip participants
-       
         seq4id = {}
         for seqObj in s.get('data', []):
             if seqObj['object'] == 'interactor':
