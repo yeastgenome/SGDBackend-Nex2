@@ -360,4 +360,9 @@ def main(global_config, **settings):
     config.scan()
     config.add_static_view(name='assets', path='./build')
 
+    # the gene list expression heatmap needs a dataset list and a baseline
+    # that take a while to build; start on them now instead of on the first request
+    from .gene_list_expression import prewarm
+    prewarm()
+
     return config.make_wsgi_app()

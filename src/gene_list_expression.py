@@ -18,14 +18,18 @@ log2(value / row mean) rule zeroes every value <= 0). Such "flattened"
 datasets (> MAX_ZERO_FRACTION zeros in the baseline sample) are left out of
 the default view and ranked last, flagged, but can still be picked.
 """
+import logging
 import re
-from collections import OrderedDict
+import threading
+from collections import OrderedDict, defaultdict
 
 import numpy as np
 from sqlalchemy import text
 
 from .gene_list_helpers import MAX_INPUT_IDENTIFIERS, _cached, get_lookup, resolve_identifiers
 from .models import DBSession
+
+log = logging.getLogger(__name__)
 
 MAX_GENES = 100
 DEFAULT_TOP_DATASETS = 12
@@ -124,40 +128,40 @@ def _average_linkage_order(matrix):
     return members[int(np.flatnonzero(active)[0])]
 
 
-def _fetch_values(gene_ids):
-    """{(gene_id, sample_id): log2 ratio} for the genes."""
+def _fetch_values(gene_ids, sample_ids):
+    """{(gene_id, sample_id): log2 ratio} for the genes in the given samples."""
     values = {}
     for gene_id, sample_id, value in DBSession.execute(text(
             "SELECT dbentity_id, datasetsample_id, log_ratio_value FROM nex.expressionannotation "
-            "WHERE dbentity_id = ANY(:ids)"), {'ids': list(gene_ids)}):
+            "WHERE dbentity_id = ANY(:ids) AND datasetsample_id = ANY(:samples)"),
+            {'ids': list(gene_ids), 'samples': list(sample_ids)}):
         if value is not None:
             values[(gene_id, sample_id)] = float(value)
     return values
 
 
-def _dataset_spreads(gene_ids, values, datasets):
-    """Yield (dataset, per-gene std array for genes with >= 2 values) per
-    dataset with at least 2 samples."""
-    sample_col = {}
-    spans = []
-    for d in datasets.values():
-        start = len(sample_col)
-        for sample_id, _ in d['samples']:
-            sample_col[sample_id] = len(sample_col)
-        spans.append((d, start, len(sample_col)))
-    row_of = {g: i for i, g in enumerate(gene_ids)}
-    matrix = np.full((len(gene_ids), len(sample_col)), np.nan)
-    for (g, sample_id), v in values.items():
-        col = sample_col.get(sample_id)
-        if col is not None:
-            matrix[row_of[g], col] = v
-    with np.errstate(invalid='ignore'):
-        for d, start, end in spans:
-            if end - start < 2:
-                continue
-            block = matrix[:, start:end]
-            measured = np.sum(np.isfinite(block), axis=1) >= 2
-            yield d, np.nanstd(block[measured], axis=1)
+def _gene_dataset_stats(gene_ids):
+    """Rows (dataset_id, dbentity_id, n, sd, zeros) per gene and dataset: the
+    number of log2 ratios, their (population) std and how many are exactly 0.
+    Aggregated in the database: a gene has ~28,000 values, too many to pull
+    into Python for a whole list."""
+    return DBSession.execute(text(
+        "SELECT ds.dataset_id, ea.dbentity_id, count(ea.log_ratio_value) AS n, "
+        "       stddev_pop(ea.log_ratio_value) AS sd, "
+        "       count(*) FILTER (WHERE ea.log_ratio_value = 0) AS zeros "
+        "FROM nex.expressionannotation ea "
+        "JOIN nex.datasetsample ds ON ds.datasetsample_id = ea.datasetsample_id "
+        "WHERE ea.dbentity_id = ANY(:ids) "
+        "GROUP BY ds.dataset_id, ea.dbentity_id"), {'ids': list(gene_ids)}).fetchall()
+
+
+def _dataset_spreads(stats):
+    """dataset_id -> per-gene stds, for the genes with >= 2 values there."""
+    spreads = defaultdict(list)
+    for r in stats:
+        if r.n >= 2:
+            spreads[r.dataset_id].append(r.sd)
+    return spreads
 
 
 def _build_baseline():
@@ -167,18 +171,14 @@ def _build_baseline():
     gene_ids = [r[0] for r in DBSession.execute(text(
         "SELECT dbentity_id FROM nex.locusdbentity WHERE has_expression ORDER BY dbentity_id"))]
     step = max(1, len(gene_ids) // BASELINE_GENES)
-    sample = gene_ids[::step]
-    values = _fetch_values(sample)
+    stats = _gene_dataset_stats(gene_ids[::step])
     datasets = get_datasets()
-    dataset_of = {s: d['id'] for d in datasets.values() for s, _ in d['samples']}
-    totals, zeros = {}, {}
-    for (_, sample_id), v in values.items():
-        d_id = dataset_of.get(sample_id)
-        if d_id is not None:
-            totals[d_id] = totals.get(d_id, 0) + 1
-            zeros[d_id] = zeros.get(d_id, 0) + (v == 0)
-    return {d['id']: {'sd': float(np.median(spreads)), 'zero_fraction': zeros[d['id']] / totals[d['id']]}
-            for d, spreads in _dataset_spreads(sample, values, datasets) if len(spreads) and totals.get(d['id'])}
+    totals, zeros = defaultdict(int), defaultdict(int)
+    for r in stats:
+        totals[r.dataset_id] += r.n
+        zeros[r.dataset_id] += r.zeros
+    return {d_id: {'sd': float(np.median(spreads)), 'zero_fraction': zeros[d_id] / totals[d_id]}
+            for d_id, spreads in _dataset_spreads(stats).items() if d_id in datasets}
 
 
 def is_flattened(dataset_id):
@@ -190,13 +190,29 @@ def get_baseline():
     return _cached('expression_baseline', _build_baseline)
 
 
-def rank_datasets(gene_ids, values, datasets):
+def prewarm():
+    """Build the dataset list and the baseline in the background at startup,
+    so the first heatmap after a restart doesn't wait (minutes when the
+    table isn't in the database's cache) for them."""
+    def run():
+        try:
+            get_baseline()   # builds the dataset list too
+        except Exception:
+            log.exception('Pre-warming the expression heatmap caches failed')
+        finally:
+            DBSession.remove()
+    threading.Thread(target=run, name='expression-prewarm', daemon=True).start()
+
+
+def rank_datasets(gene_ids, stats, datasets):
     """Datasets measuring at least MIN_GENE_FRACTION of the genes, ranked by
     the list genes' mean std of log2 ratios minus the dataset's typical
     per-gene std (excess spread, log2 units). Flattened datasets come last."""
     baseline = get_baseline()
+    spreads_of = _dataset_spreads(stats)
     ranked = []
-    for d, spreads in _dataset_spreads(gene_ids, values, datasets):
+    for d in datasets.values():
+        spreads = spreads_of.get(d['id'], [])
         n = len(spreads)
         info = baseline.get(d['id'])
         if n == 0 or n < MIN_GENE_FRACTION * len(gene_ids) or info is None:
@@ -232,8 +248,8 @@ def get_list_expression(body):
         raise ValueError('top_datasets must be between 1 and 50')
 
     datasets = get_datasets()
-    values = _fetch_values(gene_ids)
-    ranked = rank_datasets(gene_ids, values, datasets)
+    stats = _gene_dataset_stats(gene_ids)
+    ranked = rank_datasets(gene_ids, stats, datasets)
 
     dataset_id = body.get('dataset_id')
     if dataset_id is not None:
@@ -258,6 +274,7 @@ def get_list_expression(body):
         for sample_id, label in datasets[d_id]['samples'][:MAX_COLUMNS]:
             columns.append({'sample_id': sample_id, 'label': label, 'dataset_id': d_id})
     columns_truncated = dataset_id is not None and len(datasets[dataset_id]['samples']) > MAX_COLUMNS
+    values = _fetch_values(gene_ids, [c['sample_id'] for c in columns])
     matrix = np.full((len(gene_ids), len(columns)), np.nan)
     for i, g in enumerate(gene_ids):
         for j, c in enumerate(columns):
@@ -269,7 +286,7 @@ def get_list_expression(body):
     # reported separately (e.g. genes not in S288C have no expression data).
     measured = [i for i in range(len(gene_ids)) if np.isfinite(matrix[i]).any()]
     gene_order = [measured[k] for k in _average_linkage_order(matrix[measured])] if measured else []
-    has_any_data = {g for g, _ in values}
+    has_any_data = {r.dbentity_id for r in stats}
     genes_without_data = [{'index': i, 'reason': 'not measured in the datasets shown' if gene_ids[i] in has_any_data
                            else 'no expression data'}
                           for i in range(len(gene_ids)) if i not in set(measured)]
