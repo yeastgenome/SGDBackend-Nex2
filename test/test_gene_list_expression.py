@@ -1,10 +1,23 @@
 import unittest
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, namedtuple
 from unittest import mock
 
 import numpy as np
 
 from src import gene_list_expression as gle
+
+Stat = namedtuple('Stat', 'dataset_id dbentity_id n sd zeros')
+
+
+def _stats(values, datasets, other_dataset=None):
+    """The rows _gene_dataset_stats() would return for these values: count,
+    population std and zeros per gene and dataset (samples not in datasets
+    belong to other_dataset)."""
+    dataset_of = {s: d['id'] for d in datasets.values() for s, _ in d['samples']}
+    groups = defaultdict(list)
+    for (g, s), v in values.items():
+        groups[(dataset_of.get(s, other_dataset), g)].append(v)
+    return [Stat(d, g, len(vs), float(np.std(vs)), sum(v == 0 for v in vs)) for (d, g), vs in groups.items()]
 
 
 class ClusteringTest(unittest.TestCase):
@@ -55,7 +68,7 @@ class RankDatasetsTest(unittest.TestCase):
         baseline = {1: {'sd': 0.5, 'zero_fraction': 0.0}, 2: {'sd': 0.01, 'zero_fraction': 0.0},
                     3: {'sd': 0.1, 'zero_fraction': 0.0}}
         with mock.patch.object(gle, 'get_baseline', return_value=baseline):
-            ranked = gle.rank_datasets([100, 200], self.values, self.datasets)
+            ranked = gle.rank_datasets([100, 200], _stats(self.values, self.datasets), self.datasets)
         self.assertEqual([d['id'] for d in ranked], [1, 2])     # dataset 3 has < 2 samples
         top = ranked[0]
         self.assertEqual(top['genes_measured'], 2)
@@ -69,7 +82,7 @@ class RankDatasetsTest(unittest.TestCase):
     def test_flattened_datasets_rank_last(self):
         baseline = {1: {'sd': 0.5, 'zero_fraction': 0.6}, 2: {'sd': 0.01, 'zero_fraction': 0.0}}
         with mock.patch.object(gle, 'get_baseline', return_value=baseline):
-            ranked = gle.rank_datasets([100, 200], self.values, self.datasets)
+            ranked = gle.rank_datasets([100, 200], _stats(self.values, self.datasets), self.datasets)
         self.assertEqual([(d['id'], d['flattened']) for d in ranked], [(2, False), (1, True)])
 
 
@@ -90,7 +103,9 @@ class GetListExpressionTest(unittest.TestCase):
                 mock.patch.object(gle, 'get_datasets', return_value=datasets), \
                 mock.patch.object(gle, 'get_baseline', return_value={10: {'sd': 0.1, 'zero_fraction': 0.0},
                                                                      20: {'sd': 0.1, 'zero_fraction': 0.9}}), \
-                mock.patch.object(gle, '_fetch_values', return_value=values):
+                mock.patch.object(gle, '_gene_dataset_stats', return_value=_stats(values, datasets, 30)), \
+                mock.patch.object(gle, '_fetch_values', side_effect=lambda genes, samples: {
+                    k: v for k, v in values.items() if k[1] in set(samples)}):
             out = gle.get_list_expression({'bioent_ids': [1, 2, 3, 4, 5]})   # 5 is not an active locus
         # dataset 20 is flattened: kept in the ranking, left out of the default view
         self.assertEqual([d['id'] for d in out['shown_datasets']], [10])
@@ -100,6 +115,24 @@ class GetListExpressionTest(unittest.TestCase):
         order = [out['columns'][j]['dataset_id'] for j in out['column_order']]
         self.assertEqual(sorted(out['column_order']), list(range(4)))
         self.assertEqual(order, sorted(order, key=[d['id'] for d in out['shown_datasets']].index))
+
+
+class BaselineTest(unittest.TestCase):
+
+    def test_median_spread_and_zero_fraction(self):
+        datasets = OrderedDict([(1, {'id': 1, 'samples': [(11, 'a'), (12, 'b')]}),
+                                (2, {'id': 2, 'samples': [(21, 'a'), (22, 'b')]})])
+        values = {(100, 11): 1.0, (100, 12): -1.0, (200, 11): 3.0, (200, 12): -3.0, (300, 11): 0.0,
+                  (100, 21): 0.0, (100, 22): 0.0, (200, 21): 0.0, (200, 22): 2.0}
+        with mock.patch.object(gle, 'DBSession') as session, \
+                mock.patch.object(gle, 'get_datasets', return_value=datasets), \
+                mock.patch.object(gle, '_gene_dataset_stats', return_value=_stats(values, datasets)):
+            session.execute.return_value = [(100,), (200,), (300,)]
+            baseline = gle._build_baseline()
+        self.assertEqual(baseline[1]['sd'], 2.0)              # median of 1 and 3; gene 300 has one value
+        self.assertAlmostEqual(baseline[1]['zero_fraction'], 1 / 5)
+        self.assertEqual(baseline[2]['sd'], 0.5)              # median of 0 and 1
+        self.assertAlmostEqual(baseline[2]['zero_fraction'], 3 / 4)
 
 
 if __name__ == '__main__':

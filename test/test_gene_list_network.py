@@ -102,6 +102,54 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list),
                          ['S000000001', 'S000000002', 'S000000003', 'S000000004', 'S000000004'])
 
+    def test_shared_term_kinds(self):
+        sets = {'complex': ({20: {'id': 20, 'display_name': 'AB complex', 'link': '/complex/1'}},
+                            {20: frozenset({1, 2, 5})}, None),
+                'phenotype': ({30: {'id': 30, 'display_name': 'p1', 'link': '/p1'},
+                               31: {'id': 31, 'display_name': 'p2', 'link': '/p2'},
+                               32: {'id': 32, 'display_name': 'p3', 'link': '/p3'},
+                               33: {'id': 33, 'display_name': 'p4: normal', 'link': '/p4'}},
+                              {30: frozenset({2, 3}), 31: frozenset({2, 3}), 32: frozenset({3, 4}),
+                               33: frozenset({3, 4})}, None)}
+        with mock.patch.object(gln, 'get_annotation_sets', side_effect=lambda kind: sets[kind]):
+            net = gln.get_list_network({'bioent_ids': [1, 2, 3, 4], 'edge_types': ['complex', 'phenotype']})
+        self.assertEqual(self.pairs(net, 'complex'), [('A', 'B')])
+        # phenotype edges need two shared phenotypes: B-C share p1 and p2, C-D only p3 (normal doesn't count)
+        self.assertEqual(self.pairs(net, 'phenotype'), [('B', 'C')])
+        self.assertEqual(net['edges'][-1]['detail'], ['p1', 'p2'])
+
+    def test_papers_skip_large_screens(self):
+        big = frozenset(range(1, 7)) | frozenset(range(100, 100 + gln.TERM_TYPES['paper']['max_genes']))
+        papers = ({40: {'id': 40, 'display_name': 'Small (2001)', 'link': '/reference/S1'},
+                   41: {'id': 41, 'display_name': 'Screen (2002)', 'link': '/reference/S2'}},
+                  {40: frozenset({1, 3}), 41: big})
+        with mock.patch.object(gln, '_cached', side_effect=lambda key, builder: papers):
+            net = gln.get_list_network({'bioent_ids': [1, 2, 3, 4], 'edge_types': ['paper']})
+        self.assertEqual(self.pairs(net), [('A', 'C')])
+
+    def test_term_nodes(self):
+        net = gln.get_list_network({'bioent_ids': [1, 2, 3, 4], 'edge_types': ['shared_go'], 'term_nodes': True})
+        terms = [n for n in net['nodes'] if n['kind'] == 'term']
+        # GO:2 has three list genes, GO:1 two; the broad term is left out
+        self.assertEqual([(t['name'], t['list_genes'], t['degree']) for t in terms],
+                         [('another process', 3, 3), ('specific process', 2, 2)])
+        self.assertEqual(terms[0]['id'], 't:shared_go:GO:2')
+        self.assertEqual(self.pairs(net), [('A', 'another process'), ('A', 'specific process'),
+                                           ('B', 'another process'), ('B', 'specific process'),
+                                           ('C', 'another process')])
+        self.assertEqual([n['degree'] for n in net['nodes'] if n['kind'] == 'gene'], [2, 2, 1, 0])
+        net = gln.get_list_network({'bioent_ids': [1, 2, 3, 4], 'edge_types': ['shared_go'], 'term_nodes': True,
+                                    'max_terms': 1})
+        self.assertEqual([n['name'] for n in net['nodes'] if n['kind'] == 'term'], ['another process'])
+        self.assertEqual(net['notes'], ['only the 1 go terms with the most list genes are shown (of 2)'])
+
+    def test_paralogs(self):
+        with mock.patch.object(gln, 'DBSession') as session:
+            session.execute.return_value = [(1, 3)]
+            net = gln.get_list_network({'bioent_ids': [1, 2, 3, 4], 'edge_types': ['paralog'],
+                                        'term_nodes': True})
+        self.assertEqual(self.pairs(net), [('A', 'C')])   # paralogs stay gene-gene edges
+
     def test_limit_edges(self):
         edges = [_edge('physical', i, i + 1, ev) for i, ev in enumerate([1, 1, 2, 2, 3, 5])]
         kept, used, notes = gln._limit_edges(edges, 3, 1)
