@@ -18,7 +18,7 @@ import logging
 import json
 from pathlib import Path
 
-from .models import DBSession, ESearch, Colleague, Dbentity, Edam, Referencedbentity, ReferenceFile, Referenceauthor, FileKeyword, Keyword, Referencedocument, Chebi, ChebiUrl, PhenotypeannotationCond, Phenotypeannotation, Reservedname, Straindbentity, Literatureannotation, Phenotype, Apo, Go, Goannotation, Referencetriage, Referencedeleted, Locusdbentity, LocusAlias, Dataset, DatasetKeyword, Contig, Proteindomain, Ec, Dnasequenceannotation, Straindbentity, Disease, Complexdbentity, Filedbentity, Goslim, So, ApoRelation, GoRelation, Psimod,Posttranslationannotation, Alleledbentity, AlleleAlias, Pathwaydbentity, PathwayUrl, reference_citation_batch
+from .models import DBSession, ESearch, Colleague, Dbentity, Edam, Referencedbentity, ReferenceFile, Referenceauthor, FileKeyword, Keyword, Referencedocument, Chebi, ChebiUrl, PhenotypeannotationCond, Phenotypeannotation, Reservedname, Straindbentity, Literatureannotation, Phenotype, Apo, Go, Goannotation, Referencetriage, Referencedeleted, Locusdbentity, LocusAlias, Dataset, DatasetKeyword, Contig, Proteindomain, Ec, Dnasequenceannotation, Proteinsequenceannotation, Straindbentity, Disease, Complexdbentity, Filedbentity, Goslim, So, ApoRelation, GoRelation, Psimod,Posttranslationannotation, Alleledbentity, AlleleAlias, Pathwaydbentity, PathwayUrl, reference_citation_batch
 from .helpers import extract_id_request, link_references_to_file, link_keywords_to_file, FILE_EXTENSIONS, get_locus_by_id, get_go_by_id, get_disease_by_id, primer3_parser, count_alias
 from .search_helpers import build_autocomplete_search_body_request, format_autocomplete_results, build_search_query, build_es_search_body_request, build_es_aggregation_body_request, format_search_results, format_aggregation_results, build_sequence_objects_search_query, is_digit, has_special_characters, get_multiple_terms, has_long_query, is_ncbi_term, get_ncbi_search_item
 from .models_helpers import ModelsHelper
@@ -2436,6 +2436,67 @@ def locus_sequence_details(request):
     finally:
         if DBSession:
             DBSession.remove()
+
+BLAST_SEQUENCE_TYPES = {'dna': 'GENOMIC', 'nuc': 'GENOMIC', 'genomic': 'GENOMIC', 'coding': 'CODING',
+                        'protein': 'PROTEIN', 'pep': 'PROTEIN'}
+FASTA_LINE_LENGTH = 60
+
+
+def _json_error(error_class, message):
+    return error_class(body=json.dumps({'error': message}), content_type='application/json', charset='UTF-8')
+
+
+@view_config(route_name='locus_blast_sequence', renderer='json', request_method='GET')
+def locus_blast_sequence(request):
+    # The S288C sequence of one locus for a BLAST query box (SGD and Alliance
+    # BLAST ?name= links), without the all-strain payload of sequence_details.
+    # {id}: gene or systematic name, or SGDID. ?type=dna (genomic, the default;
+    # also nuc/genomic), coding, or protein (also pep). ?format=fasta for plain
+    # FASTA instead of JSON.
+    try:
+        seq_type = (request.params.get('type') or 'dna').lower()
+        if seq_type not in BLAST_SEQUENCE_TYPES:
+            return _json_error(HTTPBadRequest, 'type must be one of: ' + ', '.join(BLAST_SEQUENCE_TYPES))
+        output = (request.params.get('format') or 'json').lower()
+        if output not in ('json', 'fasta'):
+            return _json_error(HTTPBadRequest, 'format must be json or fasta')
+        locus_id = extract_id_request(request, 'locus', safe_return=True)
+        locus = get_locus_by_id(locus_id) if locus_id else None
+        if locus is None:
+            return _json_error(HTTPNotFound, 'Unknown locus: ' + request.matchdict['id'])
+
+        kind = BLAST_SEQUENCE_TYPES[seq_type]
+        if kind == 'PROTEIN':
+            row = DBSession.query(Proteinsequenceannotation).filter_by(
+                dbentity_id=locus.dbentity_id, taxonomy_id=TAXON_ID).first()
+        else:
+            row = DBSession.query(Dnasequenceannotation).filter_by(
+                dbentity_id=locus.dbentity_id, taxonomy_id=TAXON_ID, dna_type=kind).first()
+        if row is None:
+            return _json_error(HTTPNotFound, 'No S288C %s sequence for %s' % (kind.lower(), locus.display_name))
+
+        header = row.file_header if row.file_header.startswith('>') else '>' + row.file_header
+        if output == 'fasta':
+            lines = [header] + [row.residues[i:i + FASTA_LINE_LENGTH]
+                                for i in range(0, len(row.residues), FASTA_LINE_LENGTH)]
+            return Response(body='\n'.join(lines) + '\n', content_type='text/plain', charset='UTF-8')
+        return {
+            'name': locus.display_name,
+            'systematic_name': locus.systematic_name,
+            'sgdid': locus.sgdid,
+            'strain': 'S288C',
+            'type': kind.lower(),
+            'header': header,
+            'length': len(row.residues),
+            'seq': row.residues,
+        }
+    except Exception as e:
+        log.exception(e)
+        return _json_error(HTTPInternalServerError, 'Getting the sequence failed')
+    finally:
+        if DBSession:
+            DBSession.remove()
+
 
 @view_config(route_name='bioentity_list', renderer='json', request_method='POST')
 def analyze(request):

@@ -140,6 +140,7 @@ def main(global_config, **settings):
     config.add_route('locus_neighbor_sequence_details', '/locus/{id}/neighbor_sequence_details', request_method='GET')
     config.add_route('locus_synteny_neighbors', '/locus/{id}/synteny_neighbors', request_method='GET')
     config.add_route('locus_sequence_details', '/locus/{id}/sequence_details', request_method='GET')
+    config.add_route('locus_blast_sequence', '/locus/{id}/blast_sequence', request_method='GET')
     config.add_route('locus_posttranslational_details', '/locus/{id}/posttranslational_details', request_method='GET')
     config.add_route('locus_ecnumber_details', '/locus/{id}/ecnumber_details', request_method='GET')
     config.add_route('locus_protein_experiment_details', '/locus/{id}/protein_experiment_details', request_method='GET')
