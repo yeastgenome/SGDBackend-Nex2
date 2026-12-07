@@ -2,7 +2,7 @@ import os
 from datetime import datetime
 import sys
 from Bio.Seq import Seq
-from src.models import Locusdbentity, LocusUrl, Source
+from src.models import Locusdbentity, LocusUrl, Source, Dnasequenceannotation, Dnasubsequence
 from scripts.loading.database_session import get_session
 
 __author__ = 'sweng66'
@@ -10,6 +10,11 @@ __author__ = 'sweng66'
 new_orfs = ['YLR379W-A', 'YMR008C-A', 'YJR107C-A', 'YKL104W-A', 'YGR227C-A', 'YHR052C-B', 'YHR054C-B']
 
 other_new_features = ['RE301', 'YELWdelta27', 'YNCP0002W', 'YNCM0001W', 'YNCB0008W', 'YNCH0011W', 'YNCB0014W']
+
+# gene-page BLAST links go to Alliance BLAST: R64-5-1m = SGD databases, R64-5-1f = fungal databases
+ALLIANCE_BLAST_SGD = 'https://www.alliancegenome.org/blast/SGD/R64-5-1m/'
+ALLIANCE_BLAST_FUNGAL = 'https://www.alliancegenome.org/blast/SGD/R64-5-1f/'
+S288C_TAXID = 'TAX:559292'
 
 def update_data():
 
@@ -52,12 +57,26 @@ def insert_locus_url(nex_session, display_name, obj_url, source_id, locus_id, ur
                  created_by = 'OTTO')
     nex_session.add(x)
 
+def has_intron(nex_session, locus_id):
+
+    return nex_session.query(Dnasubsequence).join(
+        Dnasequenceannotation, Dnasequenceannotation.annotation_id == Dnasubsequence.annotation_id).filter(
+        Dnasequenceannotation.dbentity_id == locus_id,
+        Dnasequenceannotation.dna_type == 'GENOMIC',
+        Dnasequenceannotation.taxonomy.has(taxid=S288C_TAXID),
+        Dnasubsequence.display_name.in_(['intron', 'five_prime_UTR_intron'])).first() is not None
+
 def add_internal_common_links(nex_session, name, source_id, locus_id):
 
-    insert_locus_url(nex_session, 'BLASTN', '/blast-sgd?name=' + name,
+    insert_locus_url(nex_session, 'BLASTN', ALLIANCE_BLAST_SGD + '?name=' + name,
                      source_id, locus_id, 'Systematic name', 'LOCUS_SEQUENCE_S288C')
 
-    insert_locus_url(nex_session, 'BLASTN vs. fungi', '/blast-fungal?name=' + name,
+    # Alliance BLAST prefills the coding sequence by default; genes with introns also get a genomic link
+    if has_intron(nex_session, locus_id):
+        insert_locus_url(nex_session, 'BLASTN (genomic)', ALLIANCE_BLAST_SGD + '?name=' + name + '&type=genomic',
+                         source_id, locus_id, 'Systematic name', 'LOCUS_SEQUENCE_S288C')
+
+    insert_locus_url(nex_session, 'BLASTN vs. fungi', ALLIANCE_BLAST_FUNGAL + '?name=' + name,
                      source_id, locus_id, 'Systematic name', 'LOCUS_SEQUENCE_OTHER_SPECIES')
 
     insert_locus_url(nex_session, 'Design Primers', '/primer3?name=' + name,
@@ -74,10 +93,10 @@ def add_internal_common_links(nex_session, name, source_id, locus_id):
     
 def add_orf_internal_links(nex_session, name, source_id, locus_id, sgdid):
 
-    insert_locus_url(nex_session, 'BLASTP', '/blast-sgd?name=' + name + '&type=protein',
+    insert_locus_url(nex_session, 'BLASTP', ALLIANCE_BLAST_SGD + '?name=' + name + '&type=protein',
                      source_id, locus_id, 'Systematic name', 'LOCUS_SEQUENCE_S288C')
 
-    insert_locus_url(nex_session, 'BLASTP vs. fungi', '/blast-fungal?name=' + name + '&type=protein',
+    insert_locus_url(nex_session, 'BLASTP vs. fungi', ALLIANCE_BLAST_FUNGAL + '?name=' + name + '&type=protein',
                      source_id, locus_id, 'Systematic name', 'LOCUS_SEQUENCE_OTHER_SPECIES')
 
     insert_locus_url(nex_session, 'Six-Frame Translation', '/seqTools?seqname=' + name + '&emboss=remap',
