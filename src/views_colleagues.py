@@ -98,6 +98,10 @@ def colleague_by_format_name(request):
         format_name = request.matchdict['format_name']
         colleague = DBSession.query(Colleague).filter(
             Colleague.format_name == format_name).one_or_none()
+        # also accept the numeric colleague_id (e.g. /colleagues/1281161), as used in Alliance Colleague_ curies
+        if colleague is None and format_name.isdigit():
+            colleague = DBSession.query(Colleague).filter(
+                Colleague.colleague_id == int(format_name)).one_or_none()
         if colleague is not None:
             # if colleague.is_in_triage:
             #    return HTTPNotFound(body=json.dumps({'error': 'Colleague not found, pending review due to recent submission update. is in triage: '}))
