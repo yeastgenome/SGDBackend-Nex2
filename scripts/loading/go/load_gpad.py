@@ -309,7 +309,9 @@ def load_new_data(data, noctua_data, complex_data, source_to_id, annotation_type
                     fw.write("No date_assigned for key=" + str(key) + "\n")
                     continue
 
-                if date_assigned_db != str(x['date_assigned']):
+                ## no GPI date for this gene (go-annotation-complete is no longer in
+                ## SGD's GPI): keep the date_assigned already in the database
+                if date_assigned_db != str(x['date_assigned']) and x.get('date_assigned_from_gpi', True):
                     fw.write("UPDATE GOANNOTATION: key=" + str(key) + " OLD date_assigned=" + date_assigned_db + ", NEW date_assigned=" + str(x['date_assigned']) + "\n")
                     # nex_session.query(Goannotation).filter_by(id=thisAnnot.annotation_id).update({"date_assigned": x['date_assigned']})
                     thisAnnot.date_assigned = x['date_assigned']
