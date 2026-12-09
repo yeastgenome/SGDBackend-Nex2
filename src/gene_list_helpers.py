@@ -23,7 +23,7 @@ from math import exp, lgamma
 import requests
 from sqlalchemy import text
 
-from .models import DBSession, run_batter_enrichment
+from .models import DBSession, fetch_go_termfinder_table, run_batter_enrichment
 
 logger = logging.getLogger(__name__)
 
@@ -464,23 +464,60 @@ def enrich_category(category, gene_ids, background_ids=None, fdr_cutoff=0.05, mi
     }
 
 
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def enrich_go(category, gene_ids, fdr_cutoff=0.05):
-    """GO enrichment through the termfinder (BATTER) service, reshaped to the
-    same row format. The service uses its own background and returns
-    multiple-test-corrected p-values (as strings), which are filtered by
-    fdr_cutoff like the other categories."""
+    """GO enrichment through GO Term Finder, reshaped to the same row format.
+    The service uses its own background and returns Bonferroni-corrected
+    p-values, which are filtered by fdr_cutoff like the other categories; it
+    computes no FDR. Falls back to the termfinder (BATTER) JSON service, which
+    only gives term, count and p-value, if the full table can't be fetched."""
     aspect, label = GO_CATEGORIES[category]
     loci = get_lookup()[0]
     names = [loci[i]['systematic_name'] for i in gene_ids if i in loci]
+    by_name = {loci[i]['systematic_name']: loci[i] for i in gene_ids if i in loci}
     results = []
-    for row in run_batter_enrichment(names, aspect=aspect, context='gene_list_enrichment'):
-        try:
-            pvalue = float(row['pvalue'])
-            list_count = int(row['match_count'])
-        except (TypeError, ValueError):
-            continue
-        if pvalue <= fdr_cutoff:
-            results.append({'term': row['go'], 'list_count': list_count, 'pvalue': pvalue, 'fdr': None, 'genes': []})
+    table = fetch_go_termfinder_table(names, aspect=aspect)
+    if table is not None:
+        for row in table:
+            try:
+                pvalue = float(row['CORRECTED_PVALUE'])
+                list_count = int(row['NUM_LIST_ANNOTATIONS'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pvalue > fdr_cutoff:
+                continue
+            n, K, N = _to_int(row.get('LIST_SIZE')), _to_int(row.get('TOTAL_NUM_ANNOTATIONS')), \
+                _to_int(row.get('POPULATION_SIZE'))
+            genes = [by_name[g.strip()] for g in (row.get('ANNOTATED_GENES') or '').split(',') if g.strip() in by_name]
+            genes.sort(key=lambda x: x['display_name'])
+            results.append({
+                'term': {'display_name': row['TERM'], 'link': '/go/' + row['GOID'], 'id': row['GOID']},
+                'list_count': list_count,
+                'list_total': n,
+                'background_count': K,
+                'background_total': N,
+                'fold_enrichment': round((list_count / n) / (K / N), 2) if n and K and N else None,
+                'pvalue': pvalue,
+                'fdr': None,
+                'genes': [{'id': g['id'], 'display_name': g['display_name'],
+                           'systematic_name': g['systematic_name'], 'link': g['link']} for g in genes],
+            })
+    else:
+        for row in run_batter_enrichment(names, aspect=aspect, context='gene_list_enrichment'):
+            try:
+                pvalue = float(row['pvalue'])
+                list_count = int(row['match_count'])
+            except (TypeError, ValueError):
+                continue
+            if pvalue <= fdr_cutoff:
+                results.append({'term': row['go'], 'list_count': list_count, 'pvalue': pvalue, 'fdr': None,
+                                'genes': []})
     results.sort(key=lambda r: (r['pvalue'], -r['list_count']))
     return {
         'category': category,
@@ -491,7 +528,7 @@ def enrich_go(category, gene_ids, fdr_cutoff=0.05):
         'results': results[:MAX_RESULTS_PER_CATEGORY],
         'truncated': len(results) > MAX_RESULTS_PER_CATEGORY,
         'note': 'Computed by GO Term Finder with the default genome background; p-values are '
-                'multiple-test corrected by the service.',
+                'Bonferroni corrected by the service, so no separate FDR is given.',
     }
 
 
@@ -541,9 +578,17 @@ def run_list_enrichment(body):
     }
     if resolution is not None:
         out['resolution_summary'] = resolution['summary']
-    for category in categories:
-        if category in GO_CATEGORIES:
-            out['categories'].append(enrich_go(category, gene_ids, fdr_cutoff))
-        else:
-            out['categories'].append(enrich_category(category, gene_ids, background_ids, fdr_cutoff, min_overlap))
+    # GO categories are remote GO Term Finder calls (several seconds each), so
+    # run them side by side; the gene lookup is loaded first, in this thread,
+    # so the workers never touch the DB session.
+    get_lookup()
+    go_categories = [c for c in categories if c in GO_CATEGORIES]
+    with ThreadPoolExecutor(max_workers=max(len(go_categories), 1)) as pool:
+        go_futures = {c: pool.submit(enrich_go, c, gene_ids, fdr_cutoff) for c in go_categories}
+        for category in categories:
+            if category in GO_CATEGORIES:
+                out['categories'].append(go_futures[category].result())
+            else:
+                out['categories'].append(enrich_category(category, gene_ids, background_ids, fdr_cutoff,
+                                                         min_overlap))
     return out

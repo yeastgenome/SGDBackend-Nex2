@@ -2437,58 +2437,88 @@ def run_batter_enrichment(format_names, aspect='P', context='enrichment'):
     return obj
 
 
-def run_go_termfinder(format_names, aspect='P'):
-    """GO Term Finder enrichment for a set of gene systematic names.
+def fetch_go_termfinder_table(format_names, aspect='P'):
+    """Full GO Term Finder result for a set of gene systematic names.
 
     Posts the pipe-separated gene list to GOTOOLS_SERVER/gotermfinder (falling
-    back to the BATTER_URI host) and parses the tab output. Returns a list of
-    {go:{display_name,link,id}, match_count, pvalue, genes:[{display_name,link}]},
-    or [] if there are no genes or the service call fails. The genes list holds
-    the annotated genes for each term, resolved to standard names + Locus links.
+    back to the BATTER_URI host) and parses its tab output into one dict per
+    term, keyed by the tab header (GOID, TERM, CORRECTED_PVALUE,
+    NUM_LIST_ANNOTATIONS, LIST_SIZE, TOTAL_NUM_ANNOTATIONS, POPULATION_SIZE,
+    ANNOTATED_GENES, ...). Returns [] if there are no genes and None if the
+    service call fails. Successful results are cached like
+    run_batter_enrichment's.
     """
-    genes = "|".join([f for f in format_names if f])
-    if not genes:
+    format_names = [f for f in format_names if f]
+    if not format_names:
         return []
+
+    cache_key = hashlib.sha256(
+        ('tab|' + aspect + '|' + '|'.join(sorted(format_names))).encode('utf-8')).hexdigest()
+    cached = _batter_cache.get(cache_key)
+    if cached and time.time() - cached[0] < BATTER_CACHE_TTL:
+        return cached[1]
+
     base = os.environ.get('GOTOOLS_SERVER') or ''
     if not base:
         m = re.match(r'(https?://[^/]+)', os.environ.get('BATTER_URI', ''))
         base = m.group(1) if m else 'https://gotermfinder.yeastgenome.org'
     base = base.rstrip('/')
     try:
-        resp = requests.post(base + '/gotermfinder', data={'genes': genes, 'aspect': aspect}, timeout=60)
+        resp = requests.post(base + '/gotermfinder', data={'genes': '|'.join(format_names), 'aspect': aspect},
+                             timeout=60)
         tab_url = resp.json().get('tab_page')
         if not tab_url:
             return []
         tab = requests.get(tab_url, timeout=30).text
-    except Exception:
-        return []
+    except Exception as e:
+        logger.error("gotermfinder call failed: %s", e)
+        return None
+
     lines = tab.splitlines()
-    if len(lines) < 2:
+    rows = []
+    if len(lines) >= 2:
+        header = lines[0].split('\t')
+        if 'GOID' in header and 'TERM' in header:
+            for line in lines[1:]:
+                cols = line.split('\t')
+                if len(cols) > 1:
+                    rows.append(dict(zip(header, cols)))
+
+    with _batter_cache_lock:
+        if len(_batter_cache) >= BATTER_CACHE_MAX_ENTRIES:
+            now = time.time()
+            expired = [k for k, v in _batter_cache.items() if now - v[0] >= BATTER_CACHE_TTL]
+            for k in expired:
+                del _batter_cache[k]
+            while len(_batter_cache) >= BATTER_CACHE_MAX_ENTRIES:
+                oldest = min(_batter_cache, key=lambda k: _batter_cache[k][0])
+                del _batter_cache[oldest]
+        _batter_cache[cache_key] = (time.time(), rows)
+    return rows
+
+
+def run_go_termfinder(format_names, aspect='P'):
+    """GO Term Finder enrichment for a set of gene systematic names.
+
+    Returns a list of
+    {go:{display_name,link,id}, match_count, pvalue, genes:[{display_name,link}]},
+    or [] if there are no genes or the service call fails. The genes list holds
+    the annotated genes for each term, resolved to standard names + Locus links.
+    """
+    table = fetch_go_termfinder_table(format_names, aspect)
+    if not table:
         return []
-    header = lines[0].split('\t')
-    idx = {name: i for i, name in enumerate(header)}
-    try:
-        gi, ti, ci, pi = idx['GOID'], idx['TERM'], idx['NUM_LIST_ANNOTATIONS'], idx['CORRECTED_PVALUE']
-    except KeyError:
-        return []
-    ai = idx.get('ANNOTATED_GENES')
 
     # The service echoes back the systematic names we submitted; parse them per
     # term so we can resolve each to a standard name + Locus link below.
-    def parse_annotated(cols):
-        if ai is None or len(cols) <= ai:
-            return []
-        return [g.strip() for g in cols[ai].split(',') if g.strip()]
-
     rows = []
     all_names = set()
-    for line in lines[1:]:
-        cols = line.split('\t')
-        if len(cols) <= max(gi, ti, ci, pi):
+    for row in table:
+        if 'NUM_LIST_ANNOTATIONS' not in row or 'CORRECTED_PVALUE' not in row:
             continue
-        annotated = parse_annotated(cols)
+        annotated = [g.strip() for g in (row.get('ANNOTATED_GENES') or '').split(',') if g.strip()]
         all_names.update(annotated)
-        rows.append((cols, annotated))
+        rows.append((row, annotated))
 
     # One DB lookup mapping systematic name -> standard name + Locus url. Names
     # that don't resolve fall back to a name-based Locus link.
@@ -2505,13 +2535,13 @@ def run_go_termfinder(format_names, aspect='P'):
         return name_map.get(name, {"display_name": name, "link": '/locus/' + name})
 
     obj = []
-    for cols, annotated in rows:
-        count = cols[ci]
+    for row, annotated in rows:
+        count = row['NUM_LIST_ANNOTATIONS']
         genes = sorted((resolve(n) for n in annotated), key=lambda g: g["display_name"])
         obj.append({
-            "go": {"display_name": cols[ti], "link": '/go/' + cols[gi], "id": cols[gi]},
+            "go": {"display_name": row['TERM'], "link": '/go/' + row['GOID'], "id": row['GOID']},
             "match_count": int(count) if count.isdigit() else count,
-            "pvalue": cols[pi],
+            "pvalue": row['CORRECTED_PVALUE'],
             "genes": genes
         })
     return obj
