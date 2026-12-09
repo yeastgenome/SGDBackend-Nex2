@@ -1278,7 +1278,11 @@ def read_gpad2_file(filename, nex_session, sgdid_to_date_assigned, foundAnnotati
         else:
             annotation_type = 'manually curated'
 
+        ## SGD's GPI no longer carries go-annotation-complete, so most genes have no
+        ## GPI date: new annotations then take the GPAD date, and the loader keeps
+        ## the date_assigned already in the database for existing ones
         date_assigned = sgdid_to_date_assigned.get(sgdid)
+        date_assigned_from_gpi = bool(date_assigned)
         if not date_assigned:
             date_assigned = date_created
 
@@ -1295,6 +1299,7 @@ def read_gpad2_file(filename, nex_session, sgdid_to_date_assigned, foundAnnotati
                       'annotation_type': annotation_type,
                       'go_qualifier': go_qualifier,
                       'date_assigned': date_assigned,
+                      'date_assigned_from_gpi': date_assigned_from_gpi,
                       'date_created': date_created,
                       'created_by': created_by }
             if get_extension == 1 and field[10] != '':

@@ -1,7 +1,7 @@
 from src.helpers import upload_file
 from scripts.loading.database_session import get_session
 from src.models import Dbentity, Locusdbentity, LocusAlias, Locussummary, \
-                       Goannotation, Source, FilePath, Path, Complexdbentity,\
+                       Source, FilePath, Path, Complexdbentity,\
                        Taxonomy, Edam, Filedbentity, So, Dnasequenceannotation
 from urllib.request import urlretrieve
 from urllib.request import urlopen
@@ -11,6 +11,7 @@ import os
 import sys
 import gzip
 import importlib
+import unicodedata
 
 __author__ = 'sweng66'
 
@@ -22,6 +23,17 @@ CREATED_BY = os.environ['DEFAULT_USER']
 gpi_file = "scripts/dumping/curation/data/gpi.sgd"
 TAXON = 'NCBITaxon:559292'
 TAXID = 'TAX:559292'
+# UniProt reference proteome for S. cerevisiae S288C
+UNIPROT_PROTEOME = 'UP000002311'
+# GOC's GPI parser expects ASCII; characters NFKD can't reduce to ASCII are spelled out here
+ASCII_REPLACEMENTS = {
+    '\u2018': "'", '\u2019': "'", '\u201c': '"', '\u201d': '"',
+    '\u2010': '-', '\u2011': '-', '\u2012': '-', '\u2013': '-', '\u2014': '-', '\u2212': '-',
+    '\u00a0': ' ', '\u2009': ' ', '\u00b0': ' degrees', '\u00b1': '+/-', '\u00d7': 'x', '\u2192': '->',
+    '\u03b1': 'alpha', '\u03b2': 'beta', '\u03b3': 'gamma', '\u03b4': 'delta', '\u0394': 'delta',
+    '\u03b5': 'epsilon', '\u03ba': 'kappa', '\u03bb': 'lambda', '\u03bc': 'mu', '\u00b5': 'mu',
+    '\u03c3': 'sigma', '\u03c9': 'omega'
+}
 
 
 def dump_data():
@@ -30,15 +42,14 @@ def dump_data():
 
     fw = open(gpi_file, "w")
 
-    datestamp = str(datetime.now()).split(" ")[0].replace("-", "")
+    date_generated = str(datetime.now()).split(" ")[0]
+    datestamp = date_generated.replace("-", "")
 
-    write_header(fw, datestamp)
+    write_header(fw, date_generated)
 
     log.info(str(datetime.now()))
     log.info("Getting data from the database...")
 
-    source = nex_session.query(Source).filter_by(display_name='SGD').one_or_none()
-    source_id = source.source_id
     dbentity_id_to_function = dict([(x.locus_id, x.text.replace("\n", ' ').strip()) for x in nex_session.query(Locussummary).filter_by(summary_type='Function').all()])
     source_to_id = dict([(x.display_name, x.source_id) for x in nex_session.query(Source).all()])
     edam_to_id = dict([(x.format_name, x.edam_id) for x in nex_session.query(Edam).all()])
@@ -69,10 +80,6 @@ def dump_data():
             dbentity_id_to_refseq_ids[x.locus_id] = refseq_ids
         elif x.alias_type == 'RNAcentral ID':
             dbentity_id_to_rnacentral_id[x.locus_id] = x.display_name.replace("_559292", "")
-
-    dbentity_id_to_date_assigned = {}
-    for x in nex_session.query(Goannotation).filter_by(source_id=source_id, annotation_type='manually curated').all():
-        dbentity_id_to_date_assigned[x.dbentity_id] = str(x.date_assigned).split(' ')[0].replace('-', '')
 
     dbentity_id_to_so_id = {}
     i = 0
@@ -149,18 +156,17 @@ def dump_data():
             col10 = '|'.join(dbxrefs)
             
         # col11: Gene_Product_Properties
-        col11 = ''
-        if x.dbentity_id not in dbentity_id_to_rnacentral_id:
-            col11 = "db-subset=Swiss-Prot|"
-        col11 = col11 + "go-annotation-complete=" + dbentity_id_to_date_assigned.get(x.dbentity_id, '')
-        if x.dbentity_id in dbentity_id_to_function:
-            col11 = col11 + "|go-annotation-summary=" + dbentity_id_to_function[x.dbentity_id]
+        # (go-annotation-complete is not used by SGD, so it is not written)
+        properties = []
         if x.dbentity_id in dbentity_id_to_uniprot:
-            col11 = col11 + "|uniprot-proteome=" + dbentity_id_to_uniprot[x.dbentity_id]
+            properties.append("db-subset=Swiss-Prot")
+        if x.dbentity_id in dbentity_id_to_function:
+            properties.append("go-annotation-summary=" + dbentity_id_to_function[x.dbentity_id])
+        if x.dbentity_id in dbentity_id_to_uniprot:
+            properties.append("uniprot-proteome=" + UNIPROT_PROTEOME)
+        col11 = '|'.join(properties)
 
-        fw.write(col1 + "\t" + col2 + "\t" + col3 + "\t" + col4 + "\t" + col5 + "\t")
-        fw.write(col6 + "\t" + col7 + "\t" + col8 + "\t" + col9 + "\t" + col10 + "\t")
-        fw.write(col11 + "\n")
+        write_row(fw, [col1, col2, col3, col4, col5, col6, col7, col8, col9, col10, col11])
         
     ## dumping complexes
 
@@ -189,9 +195,7 @@ def dump_data():
         col10 = "ComplexPortal:" + x.complex_accession
         col11 = ''
 
-        fw.write(col1 + "\t" + col2 + "\t" + col3 + "\t" + col4 + "\t" + col5 + "\t")
-        fw.write(col6 + "\t" + col7 + "\t" + col8 + "\t" + col9 + "\t" + col10 + "\t")
-        fw.write(col11 + "\n")
+        write_row(fw, [col1, col2, col3, col4, col5, col6, col7, col8, col9, col10, col11])
         
     fw.close()
 
@@ -202,6 +206,22 @@ def dump_data():
 
     log.info(str(datetime.now()))
     log.info("Done!")
+
+def to_ascii(text):
+
+    text = ''.join(ASCII_REPLACEMENTS.get(c, c) for c in text)
+    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii')
+    return text
+
+
+def write_row(fw, cols):
+
+    line = "\t".join(cols)
+    ascii_line = to_ascii(line)
+    if ascii_line != line:
+        log.info("Non-ASCII characters replaced for " + cols[0] + " " + cols[1])
+    fw.write(ascii_line + "\n")
+
 
 def type_mapping():
 
@@ -240,12 +260,12 @@ def type_mapping():
 
 
 
-def write_header(fw, datestamp):
+def write_header(fw, date_generated):
 
+    # GPI 2.0: exactly one !generated-by (a database prefix) and an ISO !date-generated (YYYY-MM-DD)
     fw.write("!gpi-version: 2.0\n")
     fw.write("!generated-by: SGD\n")
-    fw.write("!date-generated: " + datestamp + "\n")
-    fw.write("!generated-by: Saccharomyces Genome Database (SGD)\n")
+    fw.write("!date-generated: " + date_generated + "\n")
     fw.write("!URL: https://www.yeastgenome.org/\n")
     fw.write("!Contact Email: sgd-helpdesk@lists.stanford.edu\n")
     fw.write("!Funding: NHGRI at US NIH, grant number U41-HG001315\n")
