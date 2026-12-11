@@ -11,9 +11,9 @@ new_orfs = ['YLR379W-A', 'YMR008C-A', 'YJR107C-A', 'YKL104W-A', 'YGR227C-A', 'YH
 
 other_new_features = ['RE301', 'YELWdelta27', 'YNCP0002W', 'YNCM0001W', 'YNCB0008W', 'YNCH0011W', 'YNCB0014W']
 
-# gene-page BLAST links go to Alliance BLAST: R64-5-1m = SGD databases, R64-5-1f = fungal databases
-ALLIANCE_BLAST_SGD = 'https://www.alliancegenome.org/blast/SGD/R64-5-1m/'
-ALLIANCE_BLAST_FUNGAL = 'https://www.alliancegenome.org/blast/SGD/R64-5-1f/'
+# gene-page BLAST links go to Alliance BLAST; these URLs redirect to the current genome release
+ALLIANCE_BLAST_SGD = 'https://www.alliancegenome.org/blast/SGD/'
+ALLIANCE_BLAST_FUNGAL = 'https://www.alliancegenome.org/blast/SGD/fungal/'
 S288C_TAXID = 'TAX:559292'
 
 def update_data():
