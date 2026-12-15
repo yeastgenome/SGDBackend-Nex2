@@ -5964,7 +5964,9 @@ class Locusdbentity(Dbentity):
         if not self.systematic_name.startswith('R00'):
             obj["urls"].append({
                 "category": "LOCUS_SEQUENCE",
-                "link": "https://jbrowse.yeastgenome.org/?loc=" + self.systematic_name,
+                "link": "https://www.alliancegenome.org/jbrowse2/?assembly=Saccharomyces_cerevisiae&loc=" +
+                        self.systematic_name + "&tracks=Saccharomyces_cerevisiae_all_genes,"
+                        "Saccharomyces_cerevisiae_non-gene_features",
                 "display_name": "JBrowse"
             })
         if uniprotID:
