@@ -5788,8 +5788,9 @@ class Locusdbentity(Dbentity):
                 if not ids:
                     continue
                 if len(ids) > 1:
-                    # URL-encode each ID and join with space (which becomes %20)
-                    substitute = quote(" ".join(ids))
+                    # quote each ID so Alliance search matches it exactly; unquoted, MGI:1338788 also
+                    # matches every gene whose description mentions "MGI" (or "gene" for ZFIN IDs)
+                    substitute = quote(" ".join('"%s"' % mod_id for mod_id in ids))
                     url = mod_to_template_url[mod].replace("_SUBSTITUTE_", substitute)
                 else:
                     url = allianceSearchRootUrl + "gene/" + ids[0]
